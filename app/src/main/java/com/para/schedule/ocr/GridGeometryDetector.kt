@@ -292,6 +292,58 @@ object GridGeometryDetector {
     }
 
     /**
+     * Estimates the clockwise rotation angle (in degrees, range [-4.5, +4.5]) needed to deskew
+     * a slightly tilted table image so horizontal grid lines become level.
+     * Iterates all rows of a downsampled grid to avoid row-striding aliasing at 0 degrees.
+     */
+    fun estimateSkewAngle(width: Int, height: Int, luma: IntArray): Float {
+        if (width < 64 || height < 64 || luma.size != width * height) return 0f
+        val step = max(1, min(width, height) / 480)
+        val sw = (width / step).coerceAtLeast(32)
+        val sh = (height / step).coerceAtLeast(32)
+        val dark = BooleanArray(sw * sh)
+        for (sy in 0 until sh) {
+            val srcRow = (sy * step) * width
+            val dstRow = sy * sw
+            for (sx in 0 until sw) {
+                dark[dstRow + sx] = luma[srcRow + sx * step] < 150
+            }
+        }
+
+        val cx = sw / 2f
+        val cy = sh / 2f
+        var bestAngle = 0f
+        var bestScore = -1.0
+
+        var angle = -4.5f
+        while (angle <= 4.5f) {
+            val rad = Math.toRadians(angle.toDouble())
+            val sinA = kotlin.math.sin(rad).toFloat()
+            val cosA = kotlin.math.cos(rad).toFloat()
+            val proj = IntArray(sh)
+
+            for (y in 0 until sh) {
+                val dy = y - cy
+                val rowOff = y * sw
+                for (x in 0 until sw) {
+                    if (dark[rowOff + x]) {
+                        val ny = ((x - cx) * sinA + dy * cosA + cy).roundToInt()
+                        if (ny in 0 until sh) proj[ny]++
+                    }
+                }
+            }
+            var variance = 0.0
+            for (v in proj) variance += v.toDouble() * v.toDouble()
+            if (variance > bestScore) {
+                bestScore = variance
+                bestAngle = angle
+            }
+            angle += 0.25f
+        }
+        return bestAngle
+    }
+
+    /**
      * Checks if there is NO horizontal line separating rowBottomY between colLeft and colRight,
      * indicating a vertically merged cell.
      */

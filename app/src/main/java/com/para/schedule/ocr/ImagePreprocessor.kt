@@ -12,11 +12,9 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
 import kotlin.math.abs
-import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
-import kotlin.math.sin
 
 data class PreparedImages(
     val colorBitmap: Bitmap,
@@ -112,10 +110,11 @@ object ImagePreprocessor {
             original
         }
 
-        // Estimate skew on downscaled grayscale copy
-        val skew = estimateSkewAngle(cropped)
+        // Estimate skew using unified projection-profile detector (returns clockwise deskew correction angle)
+        val initialLuma = extractLuma(cropped)
+        val skew = GridGeometryDetector.estimateSkewAngle(cropped.width, cropped.height, initialLuma)
         val deskewed = if (abs(skew) >= 0.35f) {
-            val mat = Matrix().apply { postRotate(-skew, cropped.width / 2f, cropped.height / 2f) }
+            val mat = Matrix().apply { postRotate(skew, cropped.width / 2f, cropped.height / 2f) }
             val rotated = Bitmap.createBitmap(cropped, 0, 0, cropped.width, cropped.height, mat, true)
             // Fill rotated corners with white background instead of black
             val cleanWhite = Bitmap.createBitmap(rotated.width, rotated.height, Bitmap.Config.ARGB_8888)
@@ -161,51 +160,6 @@ object ImagePreprocessor {
             luma[i] = (r * 77 + g * 150 + b * 29) ushr 8
         }
         return luma
-    }
-
-    /**
-     * Estimates small tilt angle (-4.5°..+4.5°) by maximizing variance of horizontal projection profile.
-     */
-    private fun estimateSkewAngle(bitmap: Bitmap): Float {
-        val targetW = min(640, bitmap.width)
-        val scale = targetW.toFloat() / bitmap.width.toFloat()
-        val targetH = (bitmap.height * scale).roundToInt().coerceAtLeast(64)
-        val small = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
-        val luma = extractLuma(small)
-        small.recycle()
-
-        val dark = BooleanArray(luma.size) { luma[it] < 150 }
-        var bestAngle = 0f
-        var bestScore = -1.0
-
-        val cx = targetW / 2f
-        val cy = targetH / 2f
-
-        var angle = -4.5f
-        while (angle <= 4.5f) {
-            val rad = Math.toRadians(angle.toDouble())
-            val sinA = sin(rad).toFloat()
-            val cosA = cos(rad).toFloat()
-            val proj = IntArray(targetH)
-
-            for (y in 0 until targetH step 2) {
-                val dy = y - cy
-                for (x in 0 until targetW step 2) {
-                    if (dark[y * targetW + x]) {
-                        val ny = ((x - cx) * sinA + dy * cosA + cy).roundToInt()
-                        if (ny in 0 until targetH) proj[ny]++
-                    }
-                }
-            }
-            var variance = 0.0
-            for (v in proj) variance += v.toDouble() * v.toDouble()
-            if (variance > bestScore) {
-                bestScore = variance
-                bestAngle = angle
-            }
-            angle += 0.25f
-        }
-        return bestAngle
     }
 
     /**
