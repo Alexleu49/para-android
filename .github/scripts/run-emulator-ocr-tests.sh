@@ -18,11 +18,37 @@ set +e
 TEST_EXIT=$?
 set -e
 
-# Always pull the full 22-lesson OCR diagnostic report & logcat tag (on both pass and failure)
-adb pull /sdcard/Android/data/com.para.schedule/files/ocr_diagnostic_report.txt ci-diagnostics/ocr_diagnostic_report.txt 2>/dev/null || \
-  adb exec-out run-as com.para.schedule cat files/ocr_diagnostic_report.txt > ci-diagnostics/ocr_diagnostic_report.txt 2>/dev/null || true
+# Note: AGP connectedDebugAndroidTest automatically uninstalls com.para.schedule and
+# com.para.schedule.test after test execution, which wipes /data/data/com.para.schedule
+# and /sdcard/Android/data/com.para.schedule. Therefore, do NOT rely on run-as after Gradle;
+# pull external file only if package still exists, otherwise extract cleanly from logcat and XML.
+if adb shell pm list packages 2>/dev/null | grep -q "package:com.para.schedule$"; then
+  adb pull /sdcard/Android/data/com.para.schedule/files/ocr_diagnostic_report.txt ci-diagnostics/ocr_diagnostic_report.txt 2>/dev/null || true
+fi
 
 adb logcat -d -s ParaOcrDiagnostic:I > ci-diagnostics/ocr_diagnostic_logcat.txt || true
+
+if [ ! -s ci-diagnostics/ocr_diagnostic_report.txt ]; then
+  adb logcat -d -v raw -s ParaOcrDiagnostic:I > ci-diagnostics/ocr_diagnostic_report.txt || true
+fi
+
+# Fallback: extract full diagnostic report from JUnit XML output if logcat was empty or truncated
+if [ ! -s ci-diagnostics/ocr_diagnostic_report.txt ]; then
+  python3 - <<'PY' > ci-diagnostics/ocr_diagnostic_report.txt || true
+import glob, xml.etree.ElementTree as ET
+for xml_path in sorted(glob.glob("app/build/outputs/androidTest-results/connected/**/TEST-*.xml", recursive=True)):
+    try:
+        tree = ET.parse(xml_path)
+        for elem in tree.iter():
+            text = (elem.text or "") + "\n" + (elem.attrib.get("message", "") or "")
+            if "PARA OCR 22-LESSON DIAGNOSTIC REPORT" in text:
+                idx = text.find("=== PARA OCR 22-LESSON DIAGNOSTIC REPORT ===")
+                print(text[idx:].strip() if idx >= 0 else text.strip())
+                raise SystemExit(0)
+    except ET.ParseError:
+        pass
+PY
+fi
 
 if [ -s ci-diagnostics/ocr_diagnostic_report.txt ]; then
   echo "=== OCR 22-Lesson Diagnostic Report ==="

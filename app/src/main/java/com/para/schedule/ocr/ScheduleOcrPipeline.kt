@@ -24,6 +24,9 @@ import java.time.LocalDate
 import java.time.LocalTime
 import java.util.UUID
 import kotlin.coroutines.coroutineContext
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Full on-device schedule recognition pipeline using Tesseract5 LSTM (rus + eng + optional kir)
@@ -47,6 +50,7 @@ class ScheduleOcrPipeline(
         onProgress: (OcrProgress) -> Unit
     ): OcrOutcome = withContext(Dispatchers.Default) {
         var tess: TessBaseAPI? = null
+        var engTess: TessBaseAPI? = null
         var prepared: PreparedImages? = null
 
         try {
@@ -106,6 +110,17 @@ class ScheduleOcrPipeline(
                     throw IllegalStateException("Не удалось инициализировать локальный OCR-движок Tesseract.")
                 }
                 setVariable("preserve_interword_spaces", "1")
+            }
+
+            fun getEngTess(): TessBaseAPI {
+                engTess?.let { return it }
+                return TessBaseAPI().apply {
+                    val ok = init(dataPath, "eng")
+                    if (!ok) {
+                        throw IllegalStateException("Не удалось инициализировать eng OCR-движок Tesseract.")
+                    }
+                    setVariable("preserve_interword_spaces", "1")
+                }.also { engTess = it }
             }
 
             // 1. Read title band above table
@@ -286,7 +301,11 @@ class ScheduleOcrPipeline(
                     if (inkRatio >= 0.015f) {
                         val (rawSubject, conf) = recognizeLessonCell(
                             tess = tess,
+                            getEngTess = { getEngTess() },
                             bitmap = prepared.colorBitmap,
+                            luma = prepared.luma,
+                            imgWidth = prepared.width,
+                            imgHeight = prepared.height,
                             left = targetColumn.leftPx,
                             top = rowTop,
                             right = targetColumn.rightPx,
@@ -421,13 +440,18 @@ class ScheduleOcrPipeline(
             )
         } finally {
             runCatching { tess?.recycle() }
+            runCatching { engTess?.recycle() }
             runCatching { prepared?.colorBitmap?.recycle() }
         }
     }
 
     private fun recognizeLessonCell(
         tess: TessBaseAPI,
+        getEngTess: () -> TessBaseAPI,
         bitmap: Bitmap,
+        luma: IntArray,
+        imgWidth: Int,
+        imgHeight: Int,
         left: Int,
         top: Int,
         right: Int,
@@ -445,7 +469,11 @@ class ScheduleOcrPipeline(
         )
 
         val isSingleLineHeight = (bottom - top) <= 28 && !blockResult.first.contains('\n')
-        val needsRetry = blockResult.second < 0.80f || blockResult.first.length <= 4 || isSingleLineHeight
+        val needsRetry = blockResult.second < 0.80f ||
+            blockResult.first.length <= 4 ||
+            isSingleLineHeight ||
+            hasOcrGarbageArtifacts(blockResult.first) ||
+            isMixedScriptCandidate(blockResult.first)
         if (!needsRetry) return blockResult
 
         val lineResult = recognizeRegion(
@@ -473,7 +501,221 @@ class ScheduleOcrPipeline(
             )
             best = pickBetterOcrCandidate(best, highResRetry)
         }
+
+        // Mixed Cyrillic + Latin cells or low-confidence garbage get split-segment OCR (rus+eng+kir | eng)
+        val shouldTrySplitScript = best.second < 0.74f ||
+            hasOcrGarbageArtifacts(best.first) ||
+            isMixedScriptCandidate(best.first)
+        if (shouldTrySplitScript && (right - left) >= 30 && (bottom - top) >= 10) {
+            val splitCandidate = trySplitScriptRecognition(
+                tess = tess,
+                engTess = getEngTess(),
+                bitmap = bitmap,
+                luma = luma,
+                imgWidth = imgWidth,
+                imgHeight = imgHeight,
+                left = left,
+                top = top,
+                right = right,
+                bottom = bottom,
+                allowFullEngFallback = best.second < 0.45f
+            )
+            if (splitCandidate != null) {
+                best = pickBetterOcrCandidate(best, splitCandidate)
+            }
+        }
         return best
+    }
+
+    private fun trySplitScriptRecognition(
+        tess: TessBaseAPI,
+        engTess: TessBaseAPI,
+        bitmap: Bitmap,
+        luma: IntArray,
+        imgWidth: Int,
+        imgHeight: Int,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        allowFullEngFallback: Boolean
+    ): Pair<String, Float>? {
+        val valley = findSplitScriptValley(luma, imgWidth, imgHeight, left, top, right, bottom)
+        var bestSplit: Pair<String, Float>? = null
+
+        if (valley != null) {
+            val (splitX, hasBaselineDot) = valley
+            val leftRes = recognizeRegion(
+                tess = tess,
+                bitmap = bitmap,
+                left = left,
+                top = top,
+                right = (splitX + 2).coerceAtMost(right - 4),
+                bottom = bottom,
+                pageSegMode = TessBaseAPI.PageSegMode.PSM_SINGLE_LINE,
+                targetHeight = 120
+            )
+            val rightRes = recognizeRegion(
+                tess = engTess,
+                bitmap = bitmap,
+                left = (splitX - 1).coerceAtLeast(left + 4),
+                top = top,
+                right = right,
+                bottom = bottom,
+                pageSegMode = TessBaseAPI.PageSegMode.PSM_SINGLE_LINE,
+                targetHeight = 120
+            )
+
+            val lTxt = leftRes.first.trim()
+            val rTxt = rightRes.first.trim()
+            if (lTxt.isNotEmpty() && rTxt.isNotEmpty()) {
+                val combinedText = if (hasBaselineDot || lTxt.endsWith('.') || rTxt.startsWith('.')) {
+                    "${lTxt.trimEnd('.')}.${rTxt.trimStart('.')}"
+                } else {
+                    "$lTxt $rTxt"
+                }
+                val combinedConf = (leftRes.second * 0.45f + rightRes.second * 0.55f).coerceIn(0f, 1f)
+                bestSplit = combinedText to combinedConf
+            }
+        }
+
+        if (!allowFullEngFallback && bestSplit != null) {
+            return bestSplit
+        }
+        if (!allowFullEngFallback) return null
+
+        // Also try pure English on the whole cell only when primary OCR had near-zero confidence
+        val engFull = recognizeRegion(
+            tess = engTess,
+            bitmap = bitmap,
+            left = left,
+            top = top,
+            right = right,
+            bottom = bottom,
+            pageSegMode = TessBaseAPI.PageSegMode.PSM_SINGLE_LINE,
+            targetHeight = 120
+        )
+        return when {
+            bestSplit == null -> engFull
+            else -> pickBetterOcrCandidate(bestSplit, engFull)
+        }
+    }
+
+    private fun findSplitScriptValley(
+        luma: IntArray,
+        imgWidth: Int,
+        imgHeight: Int,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int
+    ): Pair<Int, Boolean>? {
+        val l = (left + 2).coerceIn(0, imgWidth - 2)
+        val r = (right - 2).coerceIn(l + 1, imgWidth)
+        var t = (top + 1).coerceIn(0, imgHeight - 2)
+        var b = (bottom - 1).coerceIn(t + 1, imgHeight)
+        val len = max(1, r - l)
+
+        fun isDarkRow(y: Int): Boolean {
+            var dark = 0
+            val off = y * imgWidth
+            for (x in l until r) {
+                if (luma[off + x] < 145) dark++
+            }
+            return dark.toFloat() / len.toFloat() >= 0.65f
+        }
+
+        repeat(2) {
+            if (b - t > 6 && isDarkRow(t)) t++
+            if (b - t > 6 && isDarkRow(b - 1)) b--
+        }
+
+        val colW = r - l
+        if (colW < 24 || b - t < 6) return null
+        val upperEnd = t + max(3, ((b - t) * 0.72f).toInt())
+
+        val darkCol = IntArray(colW)
+        val upperCol = IntArray(colW)
+        var firstInk = -1
+        var lastInk = -1
+
+        for (i in 0 until colW) {
+            val x = l + i
+            var totalD = 0
+            var upperD = 0
+            for (y in t until b) {
+                if (luma[y * imgWidth + x] < 170) {
+                    totalD++
+                    if (y < upperEnd) upperD++
+                }
+            }
+            darkCol[i] = totalD
+            upperCol[i] = upperD
+            if (totalD > 0) {
+                if (firstInk < 0) firstInk = i
+                lastInk = i
+            }
+        }
+
+        if (firstInk < 0) return null
+        val span = lastInk - firstInk
+        if (span < 24) return null
+
+        val lo = firstInk + (span * 0.35f).toInt()
+        val hi = lastInk - (span * 0.20f).toInt()
+        if (lo >= hi) return null
+
+        var bestStart = -1
+        var bestEnd = -1
+        var bestScore = Double.NEGATIVE_INFINITY
+        val targetMid = firstInk + span * 0.62
+
+        var i = lo
+        while (i <= hi) {
+            if (upperCol[i] == 0) {
+                var j = i
+                while (j <= hi && upperCol[j] == 0) j++
+                val runEnd = j - 1
+                val runWidth = runEnd - i + 1
+                val mid = (i + runEnd) / 2.0
+                val score = (if (runWidth >= 2) 1000.0 else 0.0) +
+                    runWidth * 10.0 -
+                    abs(mid - targetMid) * 0.5
+                if (score > bestScore) {
+                    bestScore = score
+                    bestStart = i
+                    bestEnd = runEnd
+                }
+                i = j
+            } else {
+                i++
+            }
+        }
+
+        if (bestStart < 0) return null
+        var hasBaselineDot = false
+        for (k in bestStart..bestEnd) {
+            if (darkCol[k] > 0) {
+                hasBaselineDot = true
+                break
+            }
+        }
+        val midX = l + (bestStart + bestEnd) / 2
+        return midX to hasBaselineDot
+    }
+
+    private fun hasOcrGarbageArtifacts(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return false
+        if (trimmed.any { it == ']' || it == '[' || it == '}' || it == '{' || it == '|' }) return true
+        // Digit embedded inside an alphabetic token (e.g. "Co6" for "Соб")
+        return Regex("[A-Za-zА-Яа-яЁё]\\d").containsMatchIn(trimmed)
+    }
+
+    private fun isMixedScriptCandidate(raw: String): Boolean {
+        val hasCyrillic = raw.any { it in '\u0400'..'\u04FF' }
+        val hasLatin = raw.any { it in 'A'..'Z' || it in 'a'..'z' }
+        return hasCyrillic && hasLatin
     }
 
     private fun pickBetterOcrCandidate(
@@ -490,6 +732,12 @@ class ScheduleOcrPipeline(
         val bHasSlash = b.first.contains('/') || b.first.contains('\\')
         if (bHasSlash && !aHasSlash && b.second >= 0.45f) return b
         if (aHasSlash && !bHasSlash && a.second >= 0.45f) return a
+
+        // Prefer candidates without OCR bracket/digit-in-word artifacts when confidence is usable
+        val aBad = hasOcrGarbageArtifacts(a.first)
+        val bBad = hasOcrGarbageArtifacts(b.first)
+        if (aBad && !bBad && b.second >= 0.45f) return b
+        if (bBad && !aBad && a.second >= 0.45f) return a
 
         return if (b.second > a.second + 0.04f) b else a
     }

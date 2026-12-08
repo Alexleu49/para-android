@@ -161,4 +161,80 @@ class SubjectCleanerTest {
         assertEquals("2 каб", withRoom.room)
         assertFalse(withRoom.isServiceNoteOnly)
     }
+
+    @Test
+    fun `repairs mixed Cyrillic-Latin OCR variants of known subjects`() {
+        val variants = listOf(
+            "Техн.Соб.Тауа" to 0.00f,
+            "Техн.Соб.]ауа" to 0.13f,
+            "Text.Co6 Java" to 0.68f,
+            "Техн. Соб. Java" to 0.85f,
+            "Техн.Соб.Jаvа" to 0.80f
+        )
+        variants.forEach { (raw, conf) ->
+            assertEquals(
+                "Failed mixed-script normalization on '$raw'",
+                "Техн.Соб.Java",
+                SubjectCleaner.cleanCellText(rawOcr = raw, ocrConfidence = conf).subjectName
+            )
+        }
+    }
+
+    @Test
+    fun `restores dropped punctuation and spaces in known abbreviations`() {
+        val variants = listOf(
+            "Русслитер." to 0.87f,
+            "Русс литер" to 0.86f,
+            "Русс. литер." to 0.90f,
+            "Русс.литер" to 0.85f,
+            "Физ ра" to 0.82f,
+            "Физ.ра" to 0.82f
+        )
+        assertEquals("Русс.литер.", SubjectCleaner.cleanCellText("Русслитер.", ocrConfidence = 0.87f).subjectName)
+        assertEquals("Русс.литер.", SubjectCleaner.cleanCellText("Русс литер", ocrConfidence = 0.86f).subjectName)
+        assertEquals("Русс.литер.", SubjectCleaner.cleanCellText("Русс. литер.", ocrConfidence = 0.90f).subjectName)
+        assertEquals("Русс.литер.", SubjectCleaner.cleanCellText("Русс.литер", ocrConfidence = 0.85f).subjectName)
+        assertEquals("Физ-ра", SubjectCleaner.cleanCellText("Физ ра", ocrConfidence = 0.82f).subjectName)
+        assertEquals("Физ-ра", SubjectCleaner.cleanCellText("Физ.ра", ocrConfidence = 0.82f).subjectName)
+        assertEquals(6, variants.size)
+    }
+
+    @Test
+    fun `preserves unknown subjects and rejects global transliteration or distant dictionary snapping`() {
+        val unknownSubjects = listOf(
+            "Прогр.Python",
+            "Техн.Соб.C++",
+            "Техн.Соб.Ruby",
+            "Базы данных SQL",
+            "Курсы PHP",
+            "Математика",
+            "Квантовая механика",
+            "История дизайна"
+        )
+        unknownSubjects.forEach { raw ->
+            assertEquals(
+                "Unknown subject '$raw' must not be overwritten",
+                raw,
+                SubjectCleaner.cleanCellText(rawOcr = raw, ocrConfidence = 0.65f).subjectName
+            )
+        }
+
+        // Without dictionary entry, OCR variants stay untouched (no hardcoded magic)
+        assertEquals(
+            "Техн.Соб.Тауа",
+            SubjectCleaner.cleanCellText(
+                rawOcr = "Техн.Соб.Тауа",
+                knownAbbreviations = emptySet(),
+                ocrConfidence = 0.10f
+            ).subjectName
+        )
+        assertEquals(
+            "Русслитер.",
+            SubjectCleaner.cleanCellText(
+                rawOcr = "Русслитер.",
+                knownAbbreviations = emptySet(),
+                ocrConfidence = 0.87f
+            ).subjectName
+        )
+    }
 }
