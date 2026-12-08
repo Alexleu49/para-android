@@ -154,28 +154,52 @@ object DateTimeParser {
     }
 
     /**
-     * Parses time intervals like "8.00 - 9.20", "08:00–09:20", "9.30-10.50", "13.00 - 14.20".
+     * Parses time intervals like "8.00 - 9.20", "08:00–09:20", "8:00-9:20",
+     * "08.00 — 09.20", "13.00 - 14.20", "17.30 - 18.50", including OCR noise.
      */
     fun parseTimeRange(raw: String): TimeRange? {
         if (raw.isBlank()) return null
-        val normalized = normalizeOcrDigitsInNumbers(raw)
+        val preNormalized = raw
             .replace('—', '-')
             .replace('–', '-')
             .replace('−', '-')
+            .replace('~', '-')
             .replace(',', '.')
+            .replace(';', '.')
             .replace(':', '.')
+            .replace(Regex("\\s*\\.\\s*"), ".")
             .trim()
 
-        val match = Regex("(\\d{1,2})\\s*[.:;]\\s*(\\d{2})\\s*-\\s*(\\d{1,2})\\s*[.:;]\\s*(\\d{2})")
+        val normalized = normalizeOcrDigitsInNumbers(preNormalized)
+            .replace(Regex("\\s*-\\s*"), "-")
+
+        val match = Regex("(\\d{1,2})\\.(\\d{2})-(\\d{1,2})\\.(\\d{2})")
             .find(normalized)
-            ?: Regex("(\\d{1,2})\\s*(\\d{2})\\s*-\\s*(\\d{1,2})\\s*(\\d{2})").find(normalized)
+            ?: Regex("\\b(\\d{1,2})\\s+(\\d{2})-(\\d{1,2})\\s+(\\d{2})\\b").find(normalized)
+            ?: Regex("\\b(\\d{3,4})-(\\d{3,4})\\b").find(normalized)?.let { compact ->
+                val left = compact.groupValues[1]
+                val right = compact.groupValues[2]
+                val splitLeft = if (left.length == 3) left.substring(0, 1) to left.substring(1) else left.substring(0, 2) to left.substring(2)
+                val splitRight = if (right.length == 3) right.substring(0, 1) to right.substring(1) else right.substring(0, 2) to right.substring(2)
+                return validateAndBuildTimeRange(
+                    splitLeft.first.toIntOrNull(),
+                    splitLeft.second.toIntOrNull(),
+                    splitRight.first.toIntOrNull(),
+                    splitRight.second.toIntOrNull()
+                )
+            }
             ?: return null
 
-        val sh = match.groupValues[1].toIntOrNull() ?: return null
-        val sm = match.groupValues[2].toIntOrNull() ?: return null
-        val eh = match.groupValues[3].toIntOrNull() ?: return null
-        val em = match.groupValues[4].toIntOrNull() ?: return null
+        val sh = match.groupValues[1].toIntOrNull()
+        val sm = match.groupValues[2].toIntOrNull()
+        val eh = match.groupValues[3].toIntOrNull()
+        val em = match.groupValues[4].toIntOrNull()
 
+        return validateAndBuildTimeRange(sh, sm, eh, em)
+    }
+
+    private fun validateAndBuildTimeRange(sh: Int?, sm: Int?, eh: Int?, em: Int?): TimeRange? {
+        if (sh == null || sm == null || eh == null || em == null) return null
         if (sh !in 6..22 || eh !in 6..23 || sm !in 0..59 || em !in 0..59) return null
         val start = runCatching { LocalTime.of(sh, sm) }.getOrNull() ?: return null
         val end = runCatching { LocalTime.of(eh, em) }.getOrNull() ?: return null
@@ -184,29 +208,50 @@ object DateTimeParser {
     }
 
     /**
-     * Repairs common single-digit OCR confusions inside date/time/number strings.
+     * Repairs common OCR digit lookalikes (e.g. "13.OO", "O8:OO", "I7.3O") iteratively
+     * in numeric contexts while leaving pure Cyrillic/Latin words untouched.
      */
     fun normalizeOcrDigitsInNumbers(input: String): String {
-        val sb = StringBuilder(input.length)
-        for (i in input.indices) {
-            val ch = input[i]
-            val nearDigit = (i > 0 && (input[i - 1].isDigit() || input[i - 1] in ".:-/")) ||
-                (i + 1 < input.length && (input[i + 1].isDigit() || input[i + 1] in ".:-/"))
-            sb.append(
-                if (nearDigit) {
-                    when (ch) {
-                        'О', 'O', 'о', 'o' -> '0'
-                        'I', 'l', '|' -> '1'
-                        'З', 'з' -> '3'
-                        'Б', 'б' -> '6'
-                        'S' -> '5'
-                        else -> ch
-                    }
-                } else {
-                    ch
-                }
-            )
+        if (input.isEmpty()) return input
+        val chars = input.toCharArray()
+        val separators = ".:-"
+
+        fun mapOcrDigit(ch: Char): Char? = when (ch) {
+            'О', 'O', 'о', 'o' -> '0'
+            'I', 'l', '|' -> '1'
+            'З', 'з' -> '3'
+            'Б', 'б' -> '6'
+            'S', 's' -> '5'
+            else -> null
         }
-        return sb.toString()
+
+        fun hasRealLetterNeighbor(idx: Int): Boolean {
+            val leftReal = idx > 0 && chars[idx - 1].isLetter() && mapOcrDigit(chars[idx - 1]) == null
+            val rightReal = idx + 1 < chars.size && chars[idx + 1].isLetter() && mapOcrDigit(chars[idx + 1]) == null
+            return leftReal || rightReal
+        }
+
+        fun isNumericNeighbor(idx: Int): Boolean {
+            val leftIsDigit = idx > 0 && chars[idx - 1].isDigit()
+            val rightIsDigit = idx + 1 < chars.size && chars[idx + 1].isDigit()
+            val leftViaSep = idx > 1 && chars[idx - 1] in separators && chars[idx - 2].isDigit()
+            val rightViaSep = idx + 2 < chars.size && chars[idx + 1] in separators && chars[idx + 2].isDigit()
+            val leftViaSlash = idx > 1 && chars[idx - 1] == '/' && chars[idx - 2].isDigit()
+            val rightViaSlash = idx + 2 < chars.size && chars[idx + 1] == '/' && chars[idx + 2].isDigit()
+            return leftIsDigit || rightIsDigit || leftViaSep || rightViaSep || leftViaSlash || rightViaSlash
+        }
+
+        repeat(6) {
+            var changed = false
+            for (i in chars.indices) {
+                val mapped = mapOcrDigit(chars[i]) ?: continue
+                if (!hasRealLetterNeighbor(i) && isNumericNeighbor(i)) {
+                    chars[i] = mapped
+                    changed = true
+                }
+            }
+            if (!changed) return String(chars)
+        }
+        return String(chars)
     }
 }

@@ -9,7 +9,7 @@ on:
 
 jobs:
   build:
-    name: Build & Unit Test (JDK 17 / Android SDK 35)
+    name: Compile, Unit Test, Emulator OCR Test & Build APK
     runs-on: ubuntu-latest
 
     steps:
@@ -25,7 +25,7 @@ jobs:
       - name: Set up Android SDK (API 35)
         uses: android-actions/setup-android@v3
         with:
-          packages: 'platforms;android-35 build-tools;35.0.0'
+          packages: 'platforms;android-35 build-tools;35.0.0 platform-tools emulator'
 
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
@@ -33,8 +33,50 @@ jobs:
       - name: Ensure gradlew is executable
         run: chmod +x ./gradlew
 
+      - name: Compile app and test Kotlin sources
+        run: ./gradlew compileDebugUnitTestKotlin compileDebugAndroidTestKotlin --stacktrace
+
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Upload unit test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: para-unit-test-reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/test-results/testDebugUnitTest/
+          if-no-files-found: warn
+
+      - name: Enable KVM permissions for Android emulator
+        run: |
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+          fi
+
+      - name: Run Tesseract OCR Integration Test on Android Emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disk-size: 4096M
+          heap-size: 1024M
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: ./gradlew connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.para.schedule.ocr.ScheduleOcrIntegrationTest --stacktrace
+
+      - name: Upload instrumented OCR test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: para-android-test-reports
+          path: |
+            app/build/reports/androidTests/connected/
+            app/build/outputs/androidTest-results/connected/
+          if-no-files-found: warn
 
       - name: Build Debug APK
         run: ./gradlew assembleDebug --stacktrace

@@ -47,21 +47,30 @@ object GridGeometryDetector {
 
     /**
      * Computes adaptive binary mask (true = dark ink/grid pixel) using integral image
-     * local mean thresholding, resilient to uneven lighting and low contrast.
+     * local mean thresholding plus contrast-scaled percentile bounds, resilient to
+     * uneven lighting, reduced contrast, and JPEG edge shading.
      */
     fun computeAdaptiveBinary(
         width: Int,
         height: Int,
         luma: IntArray,
         windowRadius: Int = max(8, min(width, height) / 48),
-        darkDelta: Int = 22
+        darkDelta: Int? = null
     ): BooleanArray {
         val binary = BooleanArray(width * height)
-        // Compute global Otsu-like threshold as baseline for crisp scans
-        var sumGlobal = 0L
-        for (v in luma) sumGlobal += v
-        val meanGlobal = (sumGlobal / luma.size.coerceAtLeast(1)).toInt()
-        val globalCutoff = min(195, max(95, (meanGlobal * 0.72f).roundToInt()))
+        if (luma.isEmpty()) return binary
+
+        val hist = IntArray(256)
+        for (v in luma) {
+            hist[v.coerceIn(0, 255)]++
+        }
+        val pLow = percentileFromHist(hist, luma.size, 0.08f)
+        val pHigh = percentileFromHist(hist, luma.size, 0.90f)
+        val contrast = max(24, pHigh - pLow)
+
+        val effectiveDelta = darkDelta ?: max(12, min(28, (contrast * 0.16f).roundToInt()))
+        val paperCeiling = min(200, max(115, pHigh - max(24, (contrast * 0.18f).roundToInt())))
+        val globalCutoff = min(180, max(80, (pLow + contrast * 0.36f).roundToInt()))
 
         // Build integral image (width+1) x (height+1)
         val iw = width + 1
@@ -91,7 +100,7 @@ object GridGeometryDetector {
                     integral[y1 * iw + x1]
                 val localMean = (sum / count).toInt()
                 val px = luma[rowOff + x]
-                binary[rowOff + x] = px < (localMean - darkDelta) || px < min(globalCutoff, 145)
+                binary[rowOff + x] = (px < paperCeiling && px < (localMean - effectiveDelta)) || px < globalCutoff
             }
         }
         return binary
@@ -105,16 +114,28 @@ object GridGeometryDetector {
         if (width < 120 || height < 120 || luma.size != width * height) return null
         val binary = computeAdaptiveBinary(width, height, luma)
 
-        // 1. Find candidate horizontal lines via dark pixel ratio + continuous run check
+        // 1. Find candidate horizontal lines requiring both coverage AND continuous horizontal runs
+        val minHRun = max(10, width / 50)
         val hRows = mutableListOf<Pair<Int, Float>>()
         for (y in 0 until height) {
             val rowOff = y * width
             var darkCount = 0
+            var run = 0
+            var longRunSum = 0
             for (x in 0 until width) {
-                if (binary[rowOff + x]) darkCount++
+                if (binary[rowOff + x]) {
+                    darkCount++
+                    run++
+                } else {
+                    if (run >= minHRun) longRunSum += run
+                    run = 0
+                }
             }
+            if (run >= minHRun) longRunSum += run
+
             val ratio = darkCount.toFloat() / width.toFloat()
-            if (ratio >= 0.45f) {
+            val longRatio = longRunSum.toFloat() / width.toFloat()
+            if (ratio >= 0.42f && longRatio >= 0.32f) {
                 hRows.add(y to ratio)
             }
         }
@@ -122,54 +143,7 @@ object GridGeometryDetector {
         val hClusters = clusterIndices(hRows, maxGap = max(2, height / 350))
         if (hClusters.size < 4) return null
 
-        val tableTop = hClusters.first().center
-        val tableBottom = hClusters.last().center
-        val tableHeight = tableBottom - tableTop
-        if (tableHeight < height * 0.25f) return null
-
-        // 2. Find candidate vertical lines inside [tableTop..tableBottom]
-        val vCols = mutableListOf<Pair<Int, Float>>()
-        for (x in 0 until width) {
-            var darkCount = 0
-            for (y in tableTop..tableBottom) {
-                if (binary[y * width + x]) darkCount++
-            }
-            val ratio = darkCount.toFloat() / tableHeight.toFloat()
-            if (ratio >= 0.50f) {
-                vCols.add(x to ratio)
-            }
-        }
-
-        var vClusters = clusterIndices(vCols, maxGap = max(2, width / 400)).toMutableList()
-        if (vClusters.size < 3) return null
-
-        // Ensure left and right outer edges exist (sometimes outer border at x=0 is 1px or cropped)
-        val firstV = vClusters.first().center
-        if (firstV > max(8, width / 120)) {
-            // Check if horizontal lines start near x=0 (meaning left border at x=0 is slightly thin/cropped)
-            val leftEdgeSpan = countLeftSpanStart(binary, width, hClusters.map { it.center })
-            if (leftEdgeSpan < firstV - max(6, width / 120)) {
-                vClusters.add(0, LineCluster(leftEdgeSpan, leftEdgeSpan, leftEdgeSpan, 0.8f))
-            }
-        }
-
-        val tableLeft = vClusters.first().center
-        val tableRight = vClusters.last().center
-        val minColWidth = max(12, width / 80)
-
-        // Merge overly close vertical clusters (e.g. double-line borders)
-        val mergedV = mutableListOf<Int>()
-        for (cluster in vClusters) {
-            if (mergedV.isEmpty() || cluster.center - mergedV.last() >= minColWidth) {
-                mergedV.add(cluster.center)
-            } else {
-                // Keep average
-                mergedV[mergedV.lastIndex] = (mergedV.last() + cluster.center) / 2
-            }
-        }
-        if (mergedV.size < 3) return null
-
-        // 3. Merge close horizontal clusters into row boundaries
+        // Merge close horizontal clusters into clean row boundaries
         val minRowHeight = max(8, height / 110)
         val mergedH = mutableListOf<LineCluster>()
         for (cluster in hClusters) {
@@ -187,16 +161,87 @@ object GridGeometryDetector {
         }
         if (mergedH.size < 4) return null
 
+        // 2. Scan core interior vertically using run-continuity filter (rejects stacked time digits)
+        val coreTop = if (mergedH.size >= 5) mergedH[1].center else mergedH.first().center
+        val coreBottom = if (mergedH.size >= 5) mergedH[mergedH.lastIndex - 1].center else mergedH.last().center
+        val coreHeight = (coreBottom - coreTop).coerceAtLeast(1)
+        if (coreHeight < height * 0.20f) return null
+
+        val prelimV = findVerticalClusters(
+            binary = binary,
+            width = width,
+            yTop = coreTop,
+            yBottom = coreBottom,
+            minRatio = 0.42f,
+            minLongRatio = 0.30f
+        )
+        if (prelimV.size < 3) return null
+
+        // Strip any spurious outer edge lines (e.g. y=0 JPEG border above title) lacking vertical columns
+        while (mergedH.size >= 5 && !bandHasVerticalColumns(binary, width, mergedH[0].center, mergedH[1].center, prelimV)) {
+            mergedH.removeAt(0)
+        }
+        while (mergedH.size >= 5 && !bandHasVerticalColumns(binary, width, mergedH[mergedH.lastIndex - 1].center, mergedH.last().center, prelimV)) {
+            mergedH.removeAt(mergedH.lastIndex)
+        }
+        if (mergedH.size < 4) return null
+
+        val tableTop = mergedH.first().center
+        val tableBottom = mergedH.last().center
+        val tableHeight = tableBottom - tableTop
+        if (tableHeight < height * 0.25f) return null
+
+        // Re-detect vertical clusters over final [tableTop..tableBottom]
+        val vClusters = findVerticalClusters(
+            binary = binary,
+            width = width,
+            yTop = tableTop,
+            yBottom = tableBottom,
+            minRatio = 0.42f,
+            minLongRatio = 0.30f
+        ).toMutableList()
+        if (vClusters.size < 3) return null
+
+        // Restore outer left or outer right borders if 1px edge was clipped at image margin
+        val firstV = vClusters.first().center
+        if (firstV > max(6, width / 140)) {
+            val leftEdgeSpan = findOuterLeftSpan(binary, width, height, mergedH, firstV)
+            if (leftEdgeSpan != null && leftEdgeSpan < firstV - max(5, width / 160)) {
+                vClusters.add(0, LineCluster(leftEdgeSpan, leftEdgeSpan, leftEdgeSpan, 0.8f))
+            }
+        }
+
+        val lastV = vClusters.last().center
+        if (lastV < width - 1 - max(6, width / 140)) {
+            val rightEdgeSpan = findOuterRightSpan(binary, width, height, mergedH, lastV)
+            if (rightEdgeSpan != null && rightEdgeSpan > lastV + max(5, width / 160)) {
+                vClusters.add(LineCluster(rightEdgeSpan, rightEdgeSpan, rightEdgeSpan, 0.8f))
+            }
+        }
+
+        val tableLeft = vClusters.first().center
+        val tableRight = vClusters.last().center
+        val minColWidth = max(6, width / 95)
+
+        // Merge overly close vertical clusters (e.g. double-line borders)
+        val mergedV = mutableListOf<Int>()
+        for (cluster in vClusters) {
+            if (mergedV.isEmpty() || cluster.center - mergedV.last() >= minColWidth) {
+                mergedV.add(cluster.center)
+            } else {
+                mergedV[mergedV.lastIndex] = (mergedV.last() + cluster.center) / 2
+            }
+        }
+        if (mergedV.size < 3) return null
+
         // Header row is the first horizontal band inside the table
         val headerTopY = mergedH[0].center
         val headerBottomY = mergedH[1].center
 
-        // 4. Identify whether column 0 is a narrow vertical date column
-        // Clue A: column 0 is notably narrower than column 1 ("Время") or regular group columns
-        // Clue B: inner horizontal lines do NOT cross column 0, whereas day dividers DO cross column 0!
+        // 4. Identify whether column 0 is a vertical date column
         val col0Width = mergedV[1] - mergedV[0]
         val col1Width = mergedV[2] - mergedV[1]
-        val hasDateColumn = col0Width < col1Width * 0.65f ||
+        val hasDateColumn = col0Width < col1Width * 0.45f ||
             hasUnbrokenVerticalDayCells(binary, width, mergedV[0], mergedV[1], mergedH)
 
         val dateColLeft: Int
@@ -225,25 +270,15 @@ object GridGeometryDetector {
         }
         if (groupColumns.isEmpty()) return null
 
-        // 5. Group horizontal rows into day blocks!
-        // For every horizontal boundary hLines[i] (i >= 2), check if the line spans across the date column [dateColLeft..dateColRight]
+        // 5. Group horizontal rows into day blocks using continuous divider lines across date column
         val bodyLines = mergedH.drop(1).map { it.center } // starts at headerBottomY
         val dayDividerIndices = mutableListOf<Int>()
         dayDividerIndices.add(0) // headerBottomY always starts day 1
 
         if (hasDateColumn) {
-            val spanThreshold = 0.45f
             for (i in 1 until bodyLines.lastIndex) {
                 val y = bodyLines[i]
-                val crossesDateCol = lineDarkRatioInBand(
-                    binary = binary,
-                    width = width,
-                    height = height,
-                    yCenter = y,
-                    xStart = dateColLeft + 2,
-                    xEnd = dateColRight - 2
-                ) >= spanThreshold
-                if (crossesDateCol) {
+                if (isDateColDivider(binary, width, height, y, dateColLeft, dateColRight)) {
                     dayDividerIndices.add(i)
                 }
             }
@@ -294,10 +329,18 @@ object GridGeometryDetector {
     /**
      * Estimates the clockwise rotation angle (in degrees, range [-4.5, +4.5]) needed to deskew
      * a slightly tilted table image so horizontal grid lines become level.
-     * Iterates all rows of a downsampled grid to avoid row-striding aliasing at 0 degrees.
+     * Uses histogram-adaptive thresholding and iterates all downsampled rows without aliasing.
      */
     fun estimateSkewAngle(width: Int, height: Int, luma: IntArray): Float {
         if (width < 64 || height < 64 || luma.size != width * height) return 0f
+
+        val hist = IntArray(256)
+        for (v in luma) hist[v.coerceIn(0, 255)]++
+        val pLow = percentileFromHist(hist, luma.size, 0.08f)
+        val pHigh = percentileFromHist(hist, luma.size, 0.90f)
+        val contrast = max(24, pHigh - pLow)
+        val cutoff = min(185, max(85, (pLow + contrast * 0.46f).roundToInt()))
+
         val step = max(1, min(width, height) / 480)
         val sw = (width / step).coerceAtLeast(32)
         val sh = (height / step).coerceAtLeast(32)
@@ -306,7 +349,7 @@ object GridGeometryDetector {
             val srcRow = (sy * step) * width
             val dstRow = sy * sw
             for (sx in 0 until sw) {
-                dark[dstRow + sx] = luma[srcRow + sx * step] < 150
+                dark[dstRow + sx] = luma[srcRow + sx * step] < cutoff
             }
         }
 
@@ -397,6 +440,181 @@ object GridGeometryDetector {
         return if (total == 0) 0f else dark.toFloat() / total.toFloat()
     }
 
+    private fun findVerticalClusters(
+        binary: BooleanArray,
+        width: Int,
+        yTop: Int,
+        yBottom: Int,
+        minRatio: Float,
+        minLongRatio: Float
+    ): List<LineCluster> {
+        val spanHeight = (yBottom - yTop).coerceAtLeast(1)
+        val minVRun = max(10, spanHeight / 55)
+        val vCols = mutableListOf<Pair<Int, Float>>()
+        for (x in 0 until width) {
+            var darkCount = 0
+            var run = 0
+            var longRunSum = 0
+            for (y in yTop..yBottom) {
+                if (binary[y * width + x]) {
+                    darkCount++
+                    run++
+                } else {
+                    if (run >= minVRun) longRunSum += run
+                    run = 0
+                }
+            }
+            if (run >= minVRun) longRunSum += run
+            val ratio = darkCount.toFloat() / spanHeight.toFloat()
+            val longRatio = longRunSum.toFloat() / spanHeight.toFloat()
+            if (ratio >= minRatio && longRatio >= minLongRatio) {
+                vCols.add(x to ratio)
+            }
+        }
+        return clusterIndices(vCols, maxGap = max(2, width / 400))
+    }
+
+    private fun bandHasVerticalColumns(
+        binary: BooleanArray,
+        width: Int,
+        yTop: Int,
+        yBottom: Int,
+        vClusters: List<LineCluster>
+    ): Boolean {
+        val innerRows = yBottom - yTop - 1
+        if (innerRows < 3) return false
+        var hits = 0
+        for (vc in vClusters) {
+            val x = vc.center
+            var darkRows = 0
+            for (y in (yTop + 1) until yBottom) {
+                val xMin = max(0, x - 1)
+                val xMax = min(width - 1, x + 1)
+                var anyDark = false
+                for (xx in xMin..xMax) {
+                    if (binary[y * width + xx]) {
+                        anyDark = true
+                        break
+                    }
+                }
+                if (anyDark) darkRows++
+            }
+            if (darkRows >= innerRows * 0.65f) hits++
+        }
+        return hits >= max(2, vClusters.size / 3)
+    }
+
+    private fun findOuterLeftSpan(
+        binary: BooleanArray,
+        width: Int,
+        height: Int,
+        hClusters: List<LineCluster>,
+        firstV: Int
+    ): Int? {
+        val minWidth = max(5, width / 160)
+        val starts = mutableListOf<Int>()
+        for (hc in hClusters) {
+            val y = hc.center
+            var x = 0
+            while (x < firstV && !hasDarkInVerticalBand(binary, width, height, x, y)) {
+                x++
+            }
+            if (x < firstV - minWidth) {
+                starts.add(x)
+            }
+        }
+        if (starts.size < 3) return null
+        starts.sort()
+        return starts[starts.size / 4]
+    }
+
+    private fun findOuterRightSpan(
+        binary: BooleanArray,
+        width: Int,
+        height: Int,
+        hClusters: List<LineCluster>,
+        lastV: Int
+    ): Int? {
+        val minWidth = max(5, width / 160)
+        val ends = mutableListOf<Int>()
+        for (hc in hClusters) {
+            val y = hc.center
+            var x = width - 1
+            while (x > lastV && !hasDarkInVerticalBand(binary, width, height, x, y)) {
+                x--
+            }
+            if (x > lastV + minWidth) {
+                ends.add(x)
+            }
+        }
+        if (ends.size < 3) return null
+        ends.sort()
+        return ends[(ends.size * 3) / 4]
+    }
+
+    private fun hasDarkInVerticalBand(
+        binary: BooleanArray,
+        width: Int,
+        height: Int,
+        x: Int,
+        yCenter: Int
+    ): Boolean {
+        val y1 = max(0, yCenter - 1)
+        val y2 = min(height - 1, yCenter + 1)
+        for (y in y1..y2) {
+            if (binary[y * width + x]) return true
+        }
+        return false
+    }
+
+    private fun isDateColDivider(
+        binary: BooleanArray,
+        width: Int,
+        height: Int,
+        yCenter: Int,
+        colLeft: Int,
+        colRight: Int
+    ): Boolean {
+        val colWidth = (colRight - colLeft).coerceAtLeast(1)
+        val pad = max(1, colWidth / 12)
+        val xStart = (colLeft + pad).coerceIn(0, width - 1)
+        val xEnd = (colRight - pad).coerceIn(xStart + 1, width)
+        val span = (xEnd - xStart).coerceAtLeast(1)
+
+        val y1 = (yCenter - 2).coerceIn(0, height - 1)
+        val y2 = (yCenter + 2).coerceIn(0, height - 1)
+
+        var bestOverallRatio = 0f
+        var bestRightAnchoredRatio = 0f
+
+        for (y in y1..y2) {
+            val rowOff = y * width
+            var dark = 0
+            for (x in xStart until xEnd) {
+                if (binary[rowOff + x]) dark++
+            }
+            val ratio = dark.toFloat() / span.toFloat()
+            if (ratio > bestOverallRatio) bestOverallRatio = ratio
+
+            // Walk left from the divider edge at xEnd-1 (tolerating 1px anti-alias gap)
+            var x = xEnd - 1
+            var gaps = 0
+            while (x >= xStart) {
+                if (binary[rowOff + x]) {
+                    gaps = 0
+                } else {
+                    gaps++
+                    if (gaps > 1) break
+                }
+                x--
+            }
+            val anchoredLen = (xEnd - 1) - x
+            val anchoredRatio = anchoredLen.toFloat() / span.toFloat()
+            if (anchoredRatio > bestRightAnchoredRatio) bestRightAnchoredRatio = anchoredRatio
+        }
+        return bestOverallRatio >= 0.45f && bestRightAnchoredRatio >= 0.55f
+    }
+
     private fun lineDarkRatioInBand(
         binary: BooleanArray,
         width: Int,
@@ -435,20 +653,23 @@ object GridGeometryDetector {
         var uncrossedCount = 0
         for (i in 2 until hLines.lastIndex) {
             val y = hLines[i].center
-            val r = lineDarkRatioInBand(binary, width, height, y, colLeft + 2, colRight - 2)
-            if (r >= 0.45f) crossedCount++ else uncrossedCount++
+            if (isDateColDivider(binary, width, height, y, colLeft, colRight)) {
+                crossedCount++
+            } else {
+                uncrossedCount++
+            }
         }
         return crossedCount >= 2 && uncrossedCount >= 4
     }
 
-    private fun countLeftSpanStart(binary: BooleanArray, width: Int, hLines: List<Int>): Int {
-        var minStart = width
-        for (y in hLines.take(5)) {
-            var x = 0
-            while (x < width / 4 && !binary[y * width + x]) x++
-            minStart = min(minStart, x)
+    private fun percentileFromHist(hist: IntArray, total: Int, p: Float): Int {
+        val target = (total * p).roundToInt()
+        var acc = 0
+        for (i in hist.indices) {
+            acc += hist[i]
+            if (acc >= target) return i
         }
-        return minStart
+        return 255
     }
 
     private fun clusterIndices(items: List<Pair<Int, Float>>, maxGap: Int): List<LineCluster> {

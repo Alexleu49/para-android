@@ -30,19 +30,61 @@ class DateTimeParserTest {
 
     @Test
     fun `parses time intervals with dots colons dashes and OCR glitches`() {
-        val t1 = DateTimeParser.parseTimeRange("8.00 - 9.20")
-        assertNotNull(t1)
-        assertEquals(LocalTime.of(8, 0), t1!!.start)
-        assertEquals(LocalTime.of(9, 20), t1.end)
+        val validCases = listOf(
+            "8.00 - 9.20" to (LocalTime.of(8, 0) to LocalTime.of(9, 20)),
+            "08:00–09:20" to (LocalTime.of(8, 0) to LocalTime.of(9, 20)),
+            "8:00-9:20" to (LocalTime.of(8, 0) to LocalTime.of(9, 20)),
+            "08.00 — 09.20" to (LocalTime.of(8, 0) to LocalTime.of(9, 20)),
+            "09:30–10:50" to (LocalTime.of(9, 30) to LocalTime.of(10, 50)),
+            "13.00 - 14.20" to (LocalTime.of(13, 0) to LocalTime.of(14, 20)),
+            "17.30 - 18.50" to (LocalTime.of(17, 30) to LocalTime.of(18, 50)),
+            "  8 . 00   —  9 . 20  " to (LocalTime.of(8, 0) to LocalTime.of(9, 20)),
+            "13.OO - 14.20" to (LocalTime.of(13, 0) to LocalTime.of(14, 20)),
+            "O8:OO–O9:2O" to (LocalTime.of(8, 0) to LocalTime.of(9, 20)),
+            "I7.3O - I8.5O" to (LocalTime.of(17, 30) to LocalTime.of(18, 50)),
+            "О8.ОО - О9.2О" to (LocalTime.of(8, 0) to LocalTime.of(9, 20))
+        )
 
-        val t2 = DateTimeParser.parseTimeRange("09:30–10:50")
-        assertNotNull(t2)
-        assertEquals(LocalTime.of(9, 30), t2!!.start)
-        assertEquals(LocalTime.of(10, 50), t2.end)
+        for ((raw, expected) in validCases) {
+            val normalized = DateTimeParser.normalizeOcrDigitsInNumbers(raw)
+            val parsed = DateTimeParser.parseTimeRange(raw)
+            assertNotNull(
+                "Failed to parse time range for raw='$raw' (normalized='$normalized')",
+                parsed
+            )
+            assertEquals(
+                "Start time mismatch for raw='$raw' (normalized='$normalized')",
+                expected.first,
+                parsed!!.start
+            )
+            assertEquals(
+                "End time mismatch for raw='$raw' (normalized='$normalized')",
+                expected.second,
+                parsed.end
+            )
+        }
 
-        val t3 = DateTimeParser.parseTimeRange("13.OO - 14.20")
-        assertNotNull(t3)
-        assertEquals(LocalTime.of(13, 0), t3!!.start)
-        assertEquals(LocalTime.of(14, 20), t3.end)
+        val invalidCases = listOf(
+            "",
+            "Время",
+            "25.00 - 26.00",
+            "10.00 - 09.00",
+            "08.75 - 09.20",
+            "09.30 - 09.30",
+            "П/О"
+        )
+        for (raw in invalidCases) {
+            val parsed = DateTimeParser.parseTimeRange(raw)
+            assertNull("Expected null for invalid time input '$raw', got $parsed", parsed)
+        }
+    }
+
+    @Test
+    fun `does not corrupt Russian words or abbreviations when normalizing OCR digits`() {
+        assertEquals("П/О", DateTimeParser.normalizeOcrDigitsInNumbers("П/О"))
+        assertEquals("ЗОЖ", DateTimeParser.normalizeOcrDigitsInNumbers("ЗОЖ"))
+        assertEquals("Время", DateTimeParser.normalizeOcrDigitsInNumbers("Время"))
+        assertEquals("11 декабря 2026", DateTimeParser.normalizeOcrDigitsInNumbers("11 декабря 2026"))
+        assertEquals("13.00 - 14.20", DateTimeParser.normalizeOcrDigitsInNumbers("13.OO - 14.20"))
     }
 }

@@ -186,10 +186,14 @@ object ImagePreprocessor {
 
         val leftDiff = abs(topLeftX - botLeftX)
         val rightDiff = abs(topRightX - botRightX)
-        val minDiff = max(12, w / 65)
+        val minDiff = max(14, w / 55)
         val maxReasonableDiff = w / 6
 
-        if ((leftDiff in minDiff..maxReasonableDiff) || (rightDiff in minDiff..maxReasonableDiff)) {
+        val bothEdgesSlanted = leftDiff in minDiff..maxReasonableDiff && rightDiff in (minDiff / 2)..maxReasonableDiff
+        val rightStronglySlanted = rightDiff in max(24, w / 30)..maxReasonableDiff
+        val leftStronglySlanted = leftDiff in max(24, w / 30)..maxReasonableDiff && rightDiff > 2
+
+        if (bothEdgesSlanted || rightStronglySlanted || leftStronglySlanted) {
             val src = floatArrayOf(
                 topLeftX.toFloat(), yTop.toFloat(),
                 topRightX.toFloat(), yTop.toFloat(),
