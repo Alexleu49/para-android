@@ -237,8 +237,9 @@ object ImagePreprocessor {
     }
 
     /**
-     * Crops a cell cleanly inside its grid borders, upscales small text to ~44px cap height,
-     * enhances local contrast, and adds white quiet padding for accurate Tesseract LSTM recognition.
+     * Crops a cell cleanly inside its grid borders, strips any residual dark grid border lines
+     * without clipping letter descenders, upscales small text cleanly, and enhances contrast with
+     * gamma stroke preservation so thin punctuation ('/', '.') survives Tesseract's Otsu binarizer.
      */
     fun prepareCellCropForOcr(
         source: Bitmap,
@@ -246,14 +247,23 @@ object ImagePreprocessor {
         top: Int,
         right: Int,
         bottom: Int,
-        insetPx: Int = 2,
+        insetPx: Int = 1,
         rotateDegrees: Float = 0f,
         targetHeightPx: Int = 96
     ): Bitmap {
-        val l = (left + insetPx).coerceIn(0, source.width - 2)
-        val t = (top + insetPx).coerceIn(0, source.height - 2)
-        val r = (right - insetPx).coerceIn(l + 2, source.width)
-        val b = (bottom - insetPx).coerceIn(t + 2, source.height)
+        var l = (left + insetPx).coerceIn(0, source.width - 2)
+        var t = (top + insetPx).coerceIn(0, source.height - 2)
+        var r = (right - insetPx).coerceIn(l + 2, source.width)
+        var b = (bottom - insetPx).coerceIn(t + 2, source.height)
+
+        // Strip residual 1px dark border lines at edges (e.g. 2px day dividers) without clipping text
+        val trimMax = 2
+        repeat(trimMax) {
+            if (b - t > 6 && isDarkBorderRow(source, l, r, t)) t++
+            if (b - t > 6 && isDarkBorderRow(source, l, r, b - 1)) b--
+            if (r - l > 6 && isDarkBorderCol(source, l, t, b)) l++
+            if (r - l > 6 && isDarkBorderCol(source, r - 1, t, b)) r--
+        }
 
         var crop = Bitmap.createBitmap(source, l, t, r - l, b - t)
         if (rotateDegrees != 0f) {
@@ -270,14 +280,15 @@ object ImagePreprocessor {
         val scaled = Bitmap.createScaledBitmap(crop, scaledW, scaledH, true)
         if (scaled !== crop) crop.recycle()
 
-        // Contrast-normalized grayscale + subtle quiet margin
+        // Contrast-normalized grayscale with stroke-preserving gamma and white quiet margin
         val pad = 16
-        val out = Bitmap.createBitmap(scaledW + pad * 2, scaledH + pad * 2, Bitmap.Config.ARGB_8888)
+        val outW = scaledW + pad * 2
+        val outH = scaledH + pad * 2
+        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
         val pixels = IntArray(scaledW * scaledH)
         scaled.getPixels(pixels, 0, scaledW, 0, 0, scaledW, scaledH)
         scaled.recycle()
 
-        // Find background brightness (90th percentile luma) and foreground dark level (5th percentile)
         val hist = IntArray(256)
         val lumas = IntArray(pixels.size)
         for (i in pixels.indices) {
@@ -286,22 +297,51 @@ object ImagePreprocessor {
             lumas[i] = lum
             hist[lum]++
         }
-        val lowCut = percentileFromHist(hist, pixels.size, 0.03f)
-        val highCut = max(lowCut + 40, percentileFromHist(hist, pixels.size, 0.85f))
+        val lowCut = percentileFromHist(hist, pixels.size, 0.02f)
+        val highCut = max(lowCut + 40, percentileFromHist(hist, pixels.size, 0.72f))
         val span = (highCut - lowCut).coerceAtLeast(1)
+        val noiseCut = highCut - max(10, (span * 0.08f).roundToInt())
+        val activeSpan = (noiseCut - lowCut).coerceAtLeast(1)
 
-        val outPixels = IntArray((scaledW + pad * 2) * (scaledH + pad * 2)) { Color.WHITE }
-        val outW = scaledW + pad * 2
+        val outPixels = IntArray(outW * outH) { Color.WHITE }
         for (y in 0 until scaledH) {
             val srcOff = y * scaledW
             val dstOff = (y + pad) * outW + pad
             for (x in 0 until scaledW) {
-                val stretched = (((lumas[srcOff + x] - lowCut) * 255) / span).coerceIn(0, 255)
-                outPixels[dstOff + x] = Color.rgb(stretched, stretched, stretched)
+                val lum = lumas[srcOff + x]
+                val gray = if (lum >= noiseCut) {
+                    255
+                } else {
+                    val tNorm = ((lum - lowCut).toDouble() / activeSpan.toDouble()).coerceIn(0.0, 1.0)
+                    (tNorm * tNorm * 255.0).roundToInt().coerceIn(0, 255)
+                }
+                outPixels[dstOff + x] = Color.rgb(gray, gray, gray)
             }
         }
-        out.setPixels(outPixels, 0, outW, 0, 0, outW, scaledH + pad * 2)
+        out.setPixels(outPixels, 0, outW, 0, 0, outW, outH)
         return out
+    }
+
+    private fun isDarkBorderRow(bitmap: Bitmap, xStart: Int, xEnd: Int, y: Int): Boolean {
+        val len = (xEnd - xStart).coerceAtLeast(1)
+        var dark = 0
+        for (x in xStart until xEnd) {
+            val p = bitmap.getPixel(x, y)
+            val lum = (((p ushr 16) and 0xFF) * 77 + ((p ushr 8) and 0xFF) * 150 + (p and 0xFF) * 29) ushr 8
+            if (lum < 145) dark++
+        }
+        return dark.toFloat() / len.toFloat() >= 0.65f
+    }
+
+    private fun isDarkBorderCol(bitmap: Bitmap, x: Int, yStart: Int, yEnd: Int): Boolean {
+        val len = (yEnd - yStart).coerceAtLeast(1)
+        var dark = 0
+        for (y in yStart until yEnd) {
+            val p = bitmap.getPixel(x, y)
+            val lum = (((p ushr 16) and 0xFF) * 77 + ((p ushr 8) and 0xFF) * 150 + (p and 0xFF) * 29) ushr 8
+            if (lum < 145) dark++
+        }
+        return dark.toFloat() / len.toFloat() >= 0.65f
     }
 
     /**

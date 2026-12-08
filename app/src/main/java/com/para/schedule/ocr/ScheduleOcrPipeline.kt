@@ -284,18 +284,19 @@ class ScheduleOcrPipeline(
                     )
 
                     if (inkRatio >= 0.015f) {
-                        val (rawSubject, conf) = recognizeRegion(
+                        val (rawSubject, conf) = recognizeLessonCell(
                             tess = tess,
                             bitmap = prepared.colorBitmap,
                             left = targetColumn.leftPx,
                             top = rowTop,
                             right = targetColumn.rightPx,
-                            bottom = rowBottom,
-                            pageSegMode = TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK,
-                            targetHeight = 96
+                            bottom = rowBottom
                         )
 
-                        val cleaned = SubjectCleaner.cleanCellText(rawSubject)
+                        val cleaned = SubjectCleaner.cleanCellText(
+                            rawOcr = rawSubject,
+                            ocrConfidence = conf
+                        )
                         if (cleaned.subjectName != null && !cleaned.isServiceNoteOnly) {
                             val colorHex = ImagePreprocessor.extractCellHighlightColorHex(
                                 colorBitmap = prepared.colorBitmap,
@@ -424,6 +425,75 @@ class ScheduleOcrPipeline(
         }
     }
 
+    private fun recognizeLessonCell(
+        tess: TessBaseAPI,
+        bitmap: Bitmap,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int
+    ): Pair<String, Float> {
+        val blockResult = recognizeRegion(
+            tess = tess,
+            bitmap = bitmap,
+            left = left,
+            top = top,
+            right = right,
+            bottom = bottom,
+            pageSegMode = TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK,
+            targetHeight = 96
+        )
+
+        val isSingleLineHeight = (bottom - top) <= 28 && !blockResult.first.contains('\n')
+        val needsRetry = blockResult.second < 0.80f || blockResult.first.length <= 4 || isSingleLineHeight
+        if (!needsRetry) return blockResult
+
+        val lineResult = recognizeRegion(
+            tess = tess,
+            bitmap = bitmap,
+            left = left,
+            top = top,
+            right = right,
+            bottom = bottom,
+            pageSegMode = TessBaseAPI.PageSegMode.PSM_SINGLE_LINE,
+            targetHeight = 112
+        )
+
+        var best = pickBetterOcrCandidate(blockResult, lineResult)
+        if (best.second < 0.65f || best.first.isBlank()) {
+            val highResRetry = recognizeRegion(
+                tess = tess,
+                bitmap = bitmap,
+                left = left,
+                top = top,
+                right = right,
+                bottom = bottom,
+                pageSegMode = TessBaseAPI.PageSegMode.PSM_SINGLE_LINE,
+                targetHeight = 136
+            )
+            best = pickBetterOcrCandidate(best, highResRetry)
+        }
+        return best
+    }
+
+    private fun pickBetterOcrCandidate(
+        a: Pair<String, Float>,
+        b: Pair<String, Float>
+    ): Pair<String, Float> {
+        val aClean = SubjectCleaner.cleanCellText(a.first, ocrConfidence = a.second)
+        val bClean = SubjectCleaner.cleanCellText(b.first, ocrConfidence = b.second)
+        if (aClean.subjectName == null && bClean.subjectName != null) return b
+        if (bClean.subjectName == null && aClean.subjectName != null) return a
+
+        // Prefer explicit punctuation preserved in raw OCR (e.g., "П/О" over "По")
+        val aHasSlash = a.first.contains('/') || a.first.contains('\\')
+        val bHasSlash = b.first.contains('/') || b.first.contains('\\')
+        if (bHasSlash && !aHasSlash && b.second >= 0.45f) return b
+        if (aHasSlash && !bHasSlash && a.second >= 0.45f) return a
+
+        return if (b.second > a.second + 0.04f) b else a
+    }
+
     private fun recognizeRegion(
         tess: TessBaseAPI,
         bitmap: Bitmap,
@@ -441,7 +511,7 @@ class ScheduleOcrPipeline(
             top = top,
             right = right,
             bottom = bottom,
-            insetPx = 2,
+            insetPx = 1,
             rotateDegrees = rotateDegrees,
             targetHeightPx = targetHeight
         )

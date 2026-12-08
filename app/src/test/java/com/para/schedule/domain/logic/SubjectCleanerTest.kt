@@ -48,4 +48,117 @@ class SubjectCleanerTest {
         assertEquals("Физкультура", SubjectCleaner.applyConfirmedAbbreviation("Физ-ра", confirmed))
         assertEquals("П/О", SubjectCleaner.applyConfirmedAbbreviation("П/О", confirmed))
     }
+
+    @Test
+    fun `normalizes explicit slash variants of PO`() {
+        val explicitVariants = listOf(
+            "П/О",
+            "п/о",
+            "П/0",
+            "П\\О",
+            "П / О",
+            "P/O",
+            "P/0",
+            "П/O",
+            "P\\О",
+            "П\\0",
+            "П/О."
+        )
+        explicitVariants.forEach { raw ->
+            assertEquals("Failed on '$raw'", "П/О", SubjectCleaner.cleanCellText(raw).subjectName)
+        }
+    }
+
+    @Test
+    fun `normalizes fused and space-separated PO using known dictionary and confidence`() {
+        val dictionaryVariants = listOf(
+            "ПО",
+            "По",
+            "по",
+            "П О",
+            "P O",
+            "П.О",
+            "PO",
+            "Po",
+            "П0",
+            "P0"
+        )
+        dictionaryVariants.forEach { raw ->
+            val cleaned = SubjectCleaner.cleanCellText(
+                rawOcr = raw,
+                knownAbbreviations = SubjectCleaner.DEFAULT_KNOWN_ABBREVIATIONS,
+                ocrConfidence = 0.78f
+            )
+            assertEquals("Expected П/О for '$raw'", "П/О", cleaned.subjectName)
+        }
+    }
+
+    @Test
+    fun `gates fused PO normalization on dictionary presence and confidence`() {
+        // Without "п/о" in dictionary, fused or separated variants are not altered
+        assertEquals(
+            "По",
+            SubjectCleaner.cleanCellText(
+                rawOcr = "По",
+                knownAbbreviations = emptySet(),
+                ocrConfidence = 0.70f
+            ).subjectName
+        )
+        assertEquals(
+            "ПО",
+            SubjectCleaner.cleanCellText(
+                rawOcr = "ПО",
+                knownAbbreviations = setOf("физ-ра", "зож"),
+                ocrConfidence = 0.70f
+            ).subjectName
+        )
+
+        // Near-perfect confidence prevents altering standalone "По", while explicit slash always normalizes
+        assertEquals(
+            "По",
+            SubjectCleaner.cleanCellText(
+                rawOcr = "По",
+                knownAbbreviations = SubjectCleaner.DEFAULT_KNOWN_ABBREVIATIONS,
+                ocrConfidence = 0.99f
+            ).subjectName
+        )
+        assertEquals(
+            "П/О",
+            SubjectCleaner.cleanCellText(
+                rawOcr = "П/0",
+                knownAbbreviations = emptySet(),
+                ocrConfidence = 0.99f
+            ).subjectName
+        )
+    }
+
+    @Test
+    fun `prevents false positives on full words and multi-word subjects`() {
+        val protectedSubjects = listOf(
+            "Понедельник",
+            "Основы комп.",
+            "Полный курс",
+            "П/О по графику",
+            "Опер.,баз.дан.",
+            "Техн.Соб.Java",
+            "Русс.литер.",
+            "Физ-ра",
+            "Курсы КГ",
+            "ЗОЖ",
+            "Физика",
+            "Химия"
+        )
+        protectedSubjects.forEach { raw ->
+            assertEquals(
+                "Must preserve '$raw'",
+                raw,
+                SubjectCleaner.cleanCellText(raw, ocrConfidence = 0.75f).subjectName
+            )
+        }
+
+        val withRoom = SubjectCleaner.cleanCellText("П/О (2 каб)")
+        assertEquals("П/О", withRoom.subjectName)
+        assertEquals("2 каб", withRoom.room)
+        assertFalse(withRoom.isServiceNoteOnly)
+    }
 }

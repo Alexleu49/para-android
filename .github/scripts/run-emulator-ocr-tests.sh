@@ -18,6 +18,17 @@ set +e
 TEST_EXIT=$?
 set -e
 
+# Always pull the full 22-lesson OCR diagnostic report & logcat tag (on both pass and failure)
+adb pull /sdcard/Android/data/com.para.schedule/files/ocr_diagnostic_report.txt ci-diagnostics/ocr_diagnostic_report.txt 2>/dev/null || \
+  adb exec-out run-as com.para.schedule cat files/ocr_diagnostic_report.txt > ci-diagnostics/ocr_diagnostic_report.txt 2>/dev/null || true
+
+adb logcat -d -s ParaOcrDiagnostic:I > ci-diagnostics/ocr_diagnostic_logcat.txt || true
+
+if [ -s ci-diagnostics/ocr_diagnostic_report.txt ]; then
+  echo "=== OCR 22-Lesson Diagnostic Report ==="
+  cat ci-diagnostics/ocr_diagnostic_report.txt
+fi
+
 if [ "$TEST_EXIT" -ne 0 ]; then
   echo "OCR integration test failed with exit code $TEST_EXIT; saving diagnostics..." >&2
   adb logcat -d -t 800 > ci-diagnostics/logcat.txt || true

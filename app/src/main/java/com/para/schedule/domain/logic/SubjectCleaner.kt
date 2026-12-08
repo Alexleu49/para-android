@@ -28,7 +28,28 @@ object SubjectCleaner {
     )
     private val noiseEdgeRegex = Regex("^[|\\[\\]_~`\"']+|[|\\[\\]_~`\"']+$")
 
-    fun cleanCellText(rawOcr: String): CleanedCell {
+    val DEFAULT_KNOWN_ABBREVIATIONS: Set<String> = setOf(
+        "п/о",
+        "физ-ра",
+        "зож",
+        "русс.литер.",
+        "русс.язык",
+        "кырг.язык",
+        "кырг.литерат.",
+        "англ.язык",
+        "техн.соб.java",
+        "курсы кг"
+    )
+
+    private val poExplicitSlashRegex = Regex("^[ПпPp]\\s*[/\\\\]\\s*[ОоOo0]\\.?$")
+    private val poSeparatedRegex = Regex("^[ПпPp](?:\\s+|\\.)[ОоOo0]\\.?$")
+    private val poFusedRegex = Regex("^[ПпPp][ОоOo0]$")
+
+    fun cleanCellText(
+        rawOcr: String,
+        knownAbbreviations: Set<String> = DEFAULT_KNOWN_ABBREVIATIONS,
+        ocrConfidence: Float = 0.85f
+    ): CleanedCell {
         val collapsed = rawOcr
             .replace('\n', ' ')
             .replace(Regex("\\s+"), " ")
@@ -79,7 +100,11 @@ object SubjectCleaner {
             subject = collapsed.removeRange(roomMatch.range).replace(Regex("\\s+"), " ").trim()
         }
 
-        subject = normalizeCommonOcrSubjectArtifacts(subject)
+        subject = normalizeCommonOcrSubjectArtifacts(
+            text = subject,
+            knownAbbreviations = knownAbbreviations,
+            ocrConfidence = ocrConfidence
+        )
         if (subject.isBlank()) {
             return CleanedCell(null, extractedRoom, null, isServiceNoteOnly = extractedRoom != null)
         }
@@ -93,20 +118,39 @@ object SubjectCleaner {
     }
 
     /**
-     * Fixes unambiguous slash/dot/Cyrillic-Latin OCR mixups in subject tokens without
-     * altering real mixed names like "Техн.Соб.Java".
+     * Fixes unambiguous slash/dot/Cyrillic-Latin OCR mixups in subject cell tokens
+     * using known abbreviation context and OCR confidence without altering unrelated words.
      */
-    fun normalizeCommonOcrSubjectArtifacts(text: String): String {
+    fun normalizeCommonOcrSubjectArtifacts(
+        text: String,
+        knownAbbreviations: Set<String> = DEFAULT_KNOWN_ABBREVIATIONS,
+        ocrConfidence: Float = 0.85f
+    ): String {
         var result = text
             .replace(" ,", ",")
             .replace(" .", ".")
             .replace(Regex("\\s+/\\s+"), "/")
             .trim()
 
-        // Common OCR glitches for "П/О" (e.g. "П/0", "П/О.", "1/0" when slash present)
-        if (Regex("^[ПпPp]\\s*[/\\\\]\\s*[ОоO0]\\.?$").matches(result)) {
-            result = "П/О"
+        // Explicit slash/backslash variants for "П/О" (always unambiguous when entire cell matches)
+        if (poExplicitSlashRegex.matches(result)) {
+            return "П/О"
         }
+
+        val knownNormalized = knownAbbreviations.map { normalizeKey(it) }.toSet()
+        val hasPoInDictionary = "п/о" in knownNormalized
+
+        // Dropped-slash variants ("П О", "П.О", "ПО", "По", "по", mixed Latin/Cyrillic)
+        // Applied ONLY to standalone subject cell text when "п/о" is in knownAbbreviations.
+        if (hasPoInDictionary) {
+            if (poSeparatedRegex.matches(result)) {
+                return "П/О"
+            }
+            if (poFusedRegex.matches(result) && ocrConfidence < 0.98f) {
+                return "П/О"
+            }
+        }
+
         // "3ОЖ" / "30Ж" -> "ЗОЖ"
         if (Regex("^[Зз3][ОоO0][Жж]$").matches(result)) {
             result = "ЗОЖ"
