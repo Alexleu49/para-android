@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Para</string>
+    <string name="widget_next_lesson_name">Ближайшая пара</string>
+    <string name="widget_next_lesson_desc">Текущая или следующая пара и оставшееся время</string>
+    <string name="widget_day_schedule_name">Расписание на день</string>
+    <string name="widget_day_schedule_desc">Список занятий выбранной группы на сегодня</string>
+    <string name="widget_week_schedule_name">Расписание на неделю</string>
+    <string name="widget_week_schedule_desc">Компактный обзор всех учебных дней недели</string>
+</resources>

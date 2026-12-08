@@ -1,0 +1,29 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist stylized calendar body -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,31c0,-3.3 2.7,-6 6,-6h36c3.3,0 6,2.7 6,6v46c0,3.3 -2.7,6 -6,6H36c-3.3,0 -6,-2.7 -6,-6V31z" />
+    <!-- Top calendar binding rings -->
+    <path
+        android:fillColor="#DCE5FF"
+        android:pathData="M40,21a3,3 0 0,1 3,3v7a3,3 0 0,1 -6,0v-7a3,3 0 0,1 3,-3zM68,21a3,3 0 0,1 3,3v7a3,3 0 0,1 -6,0v-7a3,3 0 0,1 3,-3z" />
+    <!-- Calendar header accent band -->
+    <path
+        android:fillColor="#2448C7"
+        android:pathData="M30,36h48v8H30z" />
+    <!-- Stylized schedule rows -->
+    <path
+        android:fillColor="#B9C8FA"
+        android:pathData="M38,51h16v4H38zM38,60h12v4H38zM38,69h15v4H38z" />
+    <!-- Geometric clock badge -->
+    <path
+        android:fillColor="#3B66F5"
+        android:pathData="M67,56a12,12 0 1,0 0,24 12,12 0 1,0 0,-24z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M67,59a9,9 0 1,0 0,18 9,9 0 1,0 0,-18zm-1,3.5h2v5.2l3.4,2 -1,1.7 -4.4,-2.6V62.5z" />
+</vector>

@@ -1,0 +1,3 @@
+-keep class com.googlecode.tesseract.android.** { *; }
+-keep class cz.adaptech.tesseract4android.** { *; }
+-keep class com.para.schedule.data.local.entity.** { *; }
